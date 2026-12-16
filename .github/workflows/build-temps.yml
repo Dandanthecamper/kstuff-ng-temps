@@ -1,0 +1,78 @@
+name: Build kstuff-ng + temps
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['kstuff-temps.json', 'README-TEMPS.md']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils clang-18 lld-18 llvm-18 nasm yasm unzip
+
+      - name: Patch main.c (add temps monitor, idempotent)
+        run: |
+          python3 - <<'PY'
+          p = 'src/main.c'
+          s = open(p).read()
+          if 'start_temps_monitor' not in s:
+              s = s.replace('int patch_app_db(void);\n', 'int patch_app_db(void);\nint start_temps_monitor(void);\n', 1)
+              marker = '    int shellui_rv = start_shellui_patch_thread(fpkg_supported);\n    klog_printf("kstuff-ng: start_shellui_patch_thread -> %d\\n", shellui_rv);\n'
+              assert marker in s, 'marker not found in main.c'
+              s = s.replace(marker, marker + '\n    klog_printf("kstuff-ng: start_temps_monitor -> %d\\n", start_temps_monitor());\n', 1)
+              open(p, 'w').write(s)
+          PY
+          grep -n temps src/main.c
+
+      - name: Install latest PS5 Payload SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/ps5-payload-dev/sdk/releases/latest --jq '.assets[] | select(.name=="ps5-payload-sdk.zip") | .browser_download_url' > "$RUNNER_TEMP/url"
+          curl --fail --location --retry 3 "$(cat $RUNNER_TEMP/url)" -o "$RUNNER_TEMP/sdk.zip"
+          unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP"
+          test -f "$RUNNER_TEMP/ps5-payload-sdk/toolchain/prospero.mk"
+          echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Build SQLite 3.46.1 for PS5
+        env:
+          SQLITE_SHA256: 77823cb110929c2bcb0f5d48e4833b5c59a8a6e40cdea3936b99e199dbbe5784
+        run: |
+          curl --fail --location --retry 3 https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip -o "$RUNNER_TEMP/sqlite.zip"
+          printf '%s  %s\n' "$SQLITE_SHA256" "$RUNNER_TEMP/sqlite.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/sqlite.zip" -d "$RUNNER_TEMP"
+          d="$RUNNER_TEMP/sqlite-amalgamation-3460100"
+          "$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -fPIC -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -c "$d/sqlite3.c" -o "$RUNNER_TEMP/sqlite3.o"
+          mkdir -p "$PS5_PAYLOAD_SDK/target/user/homebrew/lib"
+          "$PS5_PAYLOAD_SDK/bin/prospero-ar" rcs "$PS5_PAYLOAD_SDK/target/user/homebrew/lib/libsqlite3.a" "$RUNNER_TEMP/sqlite3.o"
+          cp "$d/sqlite3.h" "$PS5_PAYLOAD_SDK/target/include/sqlite3.h"
+
+      - name: Build payload
+        run: make -j"$(nproc)"
+
+      - name: Check and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -s kstuff.elf
+          readelf -h kstuff.elf | grep -q ELF64
+          mv kstuff.elf kstuff-temps.elf
+          sha=$(sha256sum kstuff-temps.elf | cut -d' ' -f1)
+          size=$(stat -c %s kstuff-temps.elf)
+          tag="v1.05-temps.${{ github.run_number }}"
+          gh release create "$tag" kstuff-temps.elf --title "$tag" --notes "kstuff-ng v1.05 + temps monitor (GPL-3.0). sha256 $sha, $size bytes."
+          echo "RELEASE https://github.com/${{ github.repository }}/releases/download/$tag/kstuff-temps.elf sha256=$sha size=$size"
